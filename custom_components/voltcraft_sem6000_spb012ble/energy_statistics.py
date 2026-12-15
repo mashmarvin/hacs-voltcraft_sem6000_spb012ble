@@ -38,12 +38,22 @@ def energy_statistic_id(mac: str) -> str:
     return f"{DOMAIN}:total_energy_{mac.replace(':', '').lower()}"
 
 
+def energy_statistic_name(mac: str, device_name: str | None) -> str:
+    """Human-readable label for the Energy dashboard source picker.
+
+    External statistics cannot be attached to a device registry entry, so the
+    ``name`` must uniquely identify the plug (BLE name alone is often identical).
+    """
+    label = (device_name or "Voltcraft").strip() or "Voltcraft"
+    return f"{label} ({mac.upper()}) on-device history"
+
+
 def _energy_metadata(statistic_id: str, name: str) -> StatisticMetaData:
     """Build StatisticMetaData compatible with older and newer HA recorder APIs."""
     metadata: dict[str, Any] = {
         "has_mean": False,
         "has_sum": True,
-        "name": f"{name} Total Energy",
+        "name": name,
         "source": DOMAIN,
         "statistic_id": statistic_id,
         "unit_of_measurement": UnitOfEnergy.KILO_WATT_HOUR,
@@ -101,15 +111,17 @@ async def async_import_energy_periods_with_base(
         )
 
     statistic_id = energy_statistic_id(mac)
-    async_add_external_statistics(hass, _energy_metadata(statistic_id, name), stats)
+    display_name = energy_statistic_name(mac, name)
+    async_add_external_statistics(hass, _energy_metadata(statistic_id, display_name), stats)
 
     first = stats[0]["start"]
     last = stats[-1]["start"]
     _LOGGER.info(
-        "%s: imported %s statistics samples into %s (%.3f → %.3f kWh, %s → %s)",
+        "%s: imported %s statistics samples into %s (%r) (%.3f → %.3f kWh, %s → %s)",
         mac,
         len(stats),
         statistic_id,
+        display_name,
         base_wh / 1000.0,
         running / 1000.0,
         dt_util.as_utc(first).isoformat(),

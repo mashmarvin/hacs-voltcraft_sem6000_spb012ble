@@ -25,6 +25,7 @@ from .const import (
     HISTORY_GAP_USE_DAY,
     HISTORY_GAP_USE_MONTH,
     HISTORY_HOUR_INTERVAL,
+    HISTORY_HOUR_POLL_AFTER,
     HISTORY_MONTH_INTERVAL,
     HISTORY_RESPONSE_TIMEOUT,
     NOTIFY_UUID,
@@ -274,7 +275,7 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
     async def async_setup(self) -> None:
         """Load energy store and register advertisement callbacks."""
         stored = await self._store.async_load()
-        self._energy.baseline = type(self._energy.baseline).from_dict(stored)
+        self._energy.load_dict(stored)
         # Existing config entries (upgrades / reloads) with no successful import yet
         # get a full on-device history backfill — same path as a brand-new device.
         if self._needs_full_backfill():
@@ -282,12 +283,22 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
                 "%s: no imported energy history yet; will backfill from plug on connect",
                 self.mac,
             )
+        elif self._energy.pending_wh:
+            _LOGGER.info(
+                "%s: restored %s pending hour estimate(s) (%.3f Wh) awaiting 0x0A import",
+                self.mac,
+                len(self._energy.pending_wh),
+                self._energy.pending_total_wh,
+            )
         self._unsub_ble = bluetooth.async_register_callback(
             self.hass,
             self._async_ble_device_updated,
             {"address": self._address, "connectable": True},
             bluetooth.BluetoothScanningMode.ACTIVE,
         )
+
+    async def _async_persist_energy(self) -> None:
+        await self._store.async_save(self._energy.to_dict())
 
     def _needs_full_backfill(self) -> bool:
         """True when this entry has never successfully imported plug history."""
@@ -321,18 +332,20 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
         )
         self.hass.async_create_task(self.async_request_refresh())
 
-    def _schedule_history(self, *, reason: str) -> None:
+    def _schedule_history(self, *, reason: str, delay: float | None = None) -> None:
         if self._history_task and not self._history_task.done():
             return
         # Never imported → always treat as full backfill (existing entries after upgrade too).
         if self._needs_full_backfill() and reason in ("startup", "reconnect"):
             reason = "backfill"
-        delay = (self._stagger % 15) + 1
-        _LOGGER.debug("%s: scheduling history (%s) in %ss", self.mac, reason, delay)
+        if delay is None:
+            delay = float((self._stagger % 15) + 1)
+        _LOGGER.debug("%s: scheduling history (%s) in %.1fs", self.mac, reason, delay)
 
         async def _runner() -> None:
             try:
-                await asyncio.sleep(delay)
+                if delay > 0:
+                    await asyncio.sleep(delay)
                 await self._async_run_history(reason=reason)
             except asyncio.CancelledError:
                 raise
@@ -340,6 +353,13 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
                 _LOGGER.exception("%s: history task (%s) failed", self.mac, reason)
 
         self._history_task = self.hass.async_create_task(_runner())
+
+    def _schedule_post_hour_poll(self, now: datetime) -> None:
+        """Queue a 0x0A fetch ~90s after the hour (+ per-device stagger)."""
+        seconds_into_hour = now.minute * 60 + now.second + now.microsecond / 1_000_000
+        target = HISTORY_HOUR_POLL_AFTER.total_seconds() + (self._stagger % 15)
+        delay = max(0.0, target - seconds_into_hour)
+        self._schedule_history(reason="hourly", delay=delay)
 
     async def _async_run_history(self, *, reason: str) -> None:
         """Fetch history buffers needed for the gap, stitch, import, persist.
@@ -424,7 +444,7 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
         periods = filter_new_periods(periods, import_cursor)
         if not periods:
             _LOGGER.debug("%s: no new history periods to import", self.mac)
-            await self._store.async_save(baseline.to_dict())
+            await self._async_persist_energy()
             return
 
         prior_wh = 0.0 if full_backfill else baseline.cumulative_wh
@@ -446,12 +466,21 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
             "to": last.isoformat() if last else None,
             "periods": len(periods),
         }
-        # Real hour value replaces the live estimate once imported.
-        self._energy.estimate.reset_for_hour(dt_util.now().replace(minute=0, second=0, microsecond=0))
-        await self._store.async_save(baseline.to_dict())
+        # Device hour values replace matching pending estimates — never both.
+        cleared = self._energy.clear_pending_for_periods(periods)
+        self._energy.debug_snapshot(
+            "import",
+            prefix=f"{self.mac}: ",
+        )
+        if cleared:
+            _LOGGER.debug("%s: cleared pending hours after import: %s", self.mac, cleared)
+        await self._async_persist_energy()
 
         if self._latest_data is not None:
-            self._latest_data = replace(self._latest_data, consumed_energy=self._energy.total_kwh)
+            self._latest_data = replace(
+                self._latest_data,
+                consumed_energy=self._energy.publish_kwh(),
+            )
             self.async_set_updated_data(self._latest_data)
 
     async def _async_update_data(self) -> VoltcraftData | None:
@@ -465,6 +494,8 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
         baseline = self._energy.baseline
         # Stagger by minutes derived from MAC so plugs don't align.
         minute = (now.minute + self._stagger) % 60
+        seconds_into_hour = now.minute * 60 + now.second
+        hour_poll_at = int(HISTORY_HOUR_POLL_AFTER.total_seconds()) + (self._stagger % 15)
 
         def _due(last_iso: str | None, interval: timedelta) -> bool:
             if not last_iso:
@@ -474,8 +505,12 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
                 return True
             return now - dt_util.as_local(last) >= interval
 
-        if minute < 2 and _due(baseline.last_hour_poll, HISTORY_HOUR_INTERVAL):
-            self._schedule_history(reason="hourly")
+        # Prefer ~90s-past-hour window; rollover also schedules explicitly.
+        if (
+            hour_poll_at <= seconds_into_hour < hour_poll_at + 15
+            and _due(baseline.last_hour_poll, HISTORY_HOUR_INTERVAL)
+        ):
+            self._schedule_history(reason="hourly", delay=0)
         elif minute == (15 + self._stagger) % 60 and _due(baseline.last_day_poll, HISTORY_DAY_INTERVAL):
             self._schedule_history(reason="daily")
         elif minute == (30 + self._stagger) % 60 and _due(baseline.last_month_poll, HISTORY_MONTH_INTERVAL):
@@ -490,10 +525,14 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
                 case MeasureNotifyPayload():
                     now = dt_util.now()
                     power_w = payload.power / 1000.0
-                    self._energy.estimate.add_sample(power_w, now)
+                    finished = self._energy.add_power_sample(power_w, now)
+                    if finished:
+                        self._energy.debug_snapshot("rollover", prefix=f"{self.mac}: ")
+                        self.hass.async_create_task(self._async_persist_energy())
+                        self._schedule_post_hour_poll(now)
                     self._latest_data = VoltcraftData.from_payload(
                         payload,
-                        consumed_energy_kwh=self._energy.total_kwh,
+                        consumed_energy_kwh=self._energy.publish_kwh(),
                     )
                     self.async_set_updated_data(self._latest_data)
 
@@ -542,4 +581,4 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
             CLOCK_SKEW_WARN_SECONDS,
         )
         self._energy.baseline.clock_skew_warned = True
-        await self._store.async_save(self._energy.baseline.to_dict())
+        await self._async_persist_energy()

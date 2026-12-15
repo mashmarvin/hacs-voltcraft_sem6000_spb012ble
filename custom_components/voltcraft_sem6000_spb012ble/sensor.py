@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
@@ -19,6 +21,8 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import VoltcraftDataUpdateCoordinator
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
@@ -145,7 +149,7 @@ class VoltcraftPowerFactorSensor(VoltcraftSensor):
 
 
 class VoltcraftEnergySensor(VoltcraftSensor):
-    """Total energy from on-device history (+ current-hour MEASURE estimate).
+    """Total energy from on-device history (+ pending + current-hour MEASURE estimate).
 
     Long-term Energy dashboard backfill uses the external statistic
     ``voltcraft_sem6000_spb012ble:total_energy_<mac>``. Prefer that statistic in
@@ -163,10 +167,24 @@ class VoltcraftEnergySensor(VoltcraftSensor):
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.mac}_energy"
         self._attr_name = "Total Energy"
+        self._last_native_kwh: float | None = None
 
     @property
     def native_value(self) -> float | None:
-        """Return the total energy value."""
+        """Return the total energy value (never below the last published reading)."""
+        tracker = self.coordinator.energy_tracker
         if self.coordinator.data and self.coordinator.data.consumed_energy is not None:
-            return self.coordinator.data.consumed_energy
-        return self.coordinator.energy_tracker.total_kwh
+            value = self.coordinator.data.consumed_energy
+        else:
+            value = tracker.publish_kwh()
+
+        if self._last_native_kwh is not None and value + 1e-9 < self._last_native_kwh:
+            _LOGGER.warning(
+                "%s: Total Energy native_value would drop %.6f → %.6f kWh; keeping last value",
+                self.coordinator.mac,
+                self._last_native_kwh,
+                value,
+            )
+            return self._last_native_kwh
+        self._last_native_kwh = value
+        return value

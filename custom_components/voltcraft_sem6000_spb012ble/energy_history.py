@@ -3,9 +3,10 @@
 Approximation (documented for the Energy dashboard):
 - Daily and monthly slots cannot be split into hours. Each is imported as a single
   statistic sample at the period start (midnight for days, month start for months).
-- The newest slot of each buffer is treated as potentially incomplete and is excluded
-  from imports. Live entity state may add a MEASURE-based estimate for the current hour
-  only; that estimate is never written into statistics.
+- The newest hourly slot is the in-progress hour and is excluded from imports. Live
+  entity state adds a MEASURE-based estimate for the current hour, plus any finished
+  hours still waiting for a 0x0A import (``pending_wh``). Estimates are never written
+  into statistics.
 """
 
 from __future__ import annotations
@@ -70,7 +71,7 @@ class HistoryPeriod:
 
 @dataclass
 class EnergyBaseline:
-    """Persisted energy bookkeeping for one plug."""
+    """Persisted energy bookkeeping for one plug (device-imported totals only)."""
 
     cumulative_wh: float = 0.0
     last_imported_start: str | None = None  # ISO datetime of last imported period start
@@ -103,6 +104,11 @@ class EnergyBaseline:
         )
 
 
+def hour_key(when: datetime) -> str:
+    """Stable Store key for a local hour start."""
+    return align_hour(when).isoformat()
+
+
 @dataclass
 class CurrentHourEstimate:
     """Integrate MEASURE power for the incomplete current hour (entity state only)."""
@@ -122,19 +128,54 @@ class CurrentHourEstimate:
         self.last_power_w = None
         self.last_sample_at = None
 
-    def add_sample(self, power_w: float, when: datetime) -> None:
-        hour_start = when.replace(minute=0, second=0, microsecond=0)
-        if self.hour_start is None or hour_start != self.hour_start:
-            self.reset_for_hour(hour_start)
+    def add_sample(self, power_w: float, when: datetime) -> list[tuple[datetime, float]]:
+        """Integrate power; return finished ``(hour_start, wh)`` segments.
 
-        if self.last_sample_at is not None and self.last_power_w is not None:
-            delta = (when - self.last_sample_at).total_seconds()
-            if 0 < delta < 3600:
-                # Trapezoid with previous power sample.
-                self.watt_seconds += self.last_power_w * delta
+        If the interval from the previous sample crosses one or more hour boundaries,
+        energy is split proportionally by time — nothing in the interval is dropped.
+        """
+        finished: list[tuple[datetime, float]] = []
+        when_hour = when.replace(minute=0, second=0, microsecond=0)
+
+        if self.last_sample_at is None or self.last_power_w is None:
+            self.hour_start = when_hour
+            self.watt_seconds = 0.0
+            self.last_power_w = power_w
+            self.last_sample_at = when
+            return finished
+
+        cursor = self.last_sample_at
+        prev_power = self.last_power_w
+
+        while cursor < when:
+            cur_hour = cursor.replace(minute=0, second=0, microsecond=0)
+            if self.hour_start is None:
+                self.hour_start = cur_hour
+            elif self.hour_start != cur_hour:
+                # Sample jumped into a later hour without a boundary flush (e.g. clock skew).
+                finished.append((self.hour_start, self.watt_seconds / 3600.0))
+                self.hour_start = cur_hour
+                self.watt_seconds = 0.0
+
+            boundary = cur_hour + timedelta(hours=1)
+            segment_end = min(when, boundary)
+            dt = (segment_end - cursor).total_seconds()
+            if dt > 0:
+                self.watt_seconds += prev_power * dt
+
+            if segment_end >= boundary:
+                finished.append((cur_hour, self.watt_seconds / 3600.0))
+                self.hour_start = boundary
+                self.watt_seconds = 0.0
+                cursor = boundary
+            else:
+                cursor = segment_end
 
         self.last_power_w = power_w
         self.last_sample_at = when
+        if self.hour_start is None:
+            self.hour_start = when_hour
+        return finished
 
 
 @dataclass
@@ -143,13 +184,70 @@ class EnergyTracker:
 
     baseline: EnergyBaseline = field(default_factory=EnergyBaseline)
     estimate: CurrentHourEstimate = field(default_factory=CurrentHourEstimate)
+    # Finished hours awaiting 0x0A import — keyed by hour_start ISO. Never overlaps baseline.
+    pending_wh: dict[str, float] = field(default_factory=dict)
+    last_published_kwh: float | None = None
     last_raw_frames: dict[str, str] = field(default_factory=dict)
     last_parsed: dict[str, list[int]] = field(default_factory=dict)
-    last_import_range: dict[str, str | None] = field(default_factory=lambda: {"from": None, "to": None, "periods": 0})
+    last_import_range: dict[str, str | None] = field(
+        default_factory=lambda: {"from": None, "to": None, "periods": 0}
+    )
+
+    @property
+    def pending_total_wh(self) -> float:
+        return float(sum(self.pending_wh.values()))
+
+    @property
+    def total_wh(self) -> float:
+        return self.baseline.cumulative_wh + self.pending_total_wh + self.estimate.wh
 
     @property
     def total_kwh(self) -> float:
-        return (self.baseline.cumulative_wh + self.estimate.wh) / 1000.0
+        return self.total_wh / 1000.0
+
+    def add_power_sample(self, power_w: float, when: datetime) -> list[tuple[datetime, float]]:
+        """Feed MEASURE power; move finished-hour estimates into ``pending_wh``."""
+        finished = self.estimate.add_sample(power_w, when)
+        for hour_start, wh in finished:
+            key = hour_key(hour_start)
+            self.pending_wh[key] = self.pending_wh.get(key, 0.0) + wh
+        return finished
+
+    def clear_pending_for_periods(self, periods: list[HistoryPeriod]) -> list[str]:
+        """Drop pending hours that an import has now folded into ``baseline.cumulative_wh``."""
+        imported_hours = {
+            dt_util.as_utc(period.start) for period in periods if period.kind == "hour"
+        }
+        if not imported_hours:
+            return []
+
+        cleared: list[str] = []
+        remaining: dict[str, float] = {}
+        for key, wh in self.pending_wh.items():
+            start = dt_util.parse_datetime(key)
+            if start is not None and dt_util.as_utc(start) in imported_hours:
+                cleared.append(key)
+                continue
+            remaining[key] = wh
+        self.pending_wh = remaining
+        return cleared
+
+    def publish_kwh(self) -> float:
+        """Return a non-decreasing published Total Energy value (kWh)."""
+        raw = self.total_kwh
+        if self.last_published_kwh is not None and raw + 1e-9 < self.last_published_kwh:
+            _LOGGER.warning(
+                "Total Energy would drop %.6f → %.6f kWh (baseline=%.3f pending=%.3f "
+                "estimate=%.3f Wh); keeping last published",
+                self.last_published_kwh,
+                raw,
+                self.baseline.cumulative_wh,
+                self.pending_total_wh,
+                self.estimate.wh,
+            )
+            return self.last_published_kwh
+        self.last_published_kwh = raw
+        return raw
 
     def apply_non_decreasing(self, candidate_wh: float) -> float:
         if candidate_wh + 1e-6 < self.baseline.cumulative_wh:
@@ -160,6 +258,38 @@ class EnergyTracker:
             )
             return self.baseline.cumulative_wh
         return candidate_wh
+
+    def debug_snapshot(self, label: str, *, prefix: str = "") -> None:
+        _LOGGER.debug(
+            "%s%s: baseline=%.3f Wh pending=%.3f Wh estimate=%.3f Wh published=%.6f kWh "
+            "pending_keys=%s",
+            prefix,
+            label,
+            self.baseline.cumulative_wh,
+            self.pending_total_wh,
+            self.estimate.wh,
+            self.last_published_kwh if self.last_published_kwh is not None else self.total_kwh,
+            sorted(self.pending_wh),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        data = self.baseline.to_dict()
+        data["pending_wh"] = {key: float(wh) for key, wh in self.pending_wh.items()}
+        if self.last_published_kwh is not None:
+            data["last_published_kwh"] = self.last_published_kwh
+        return data
+
+    def load_dict(self, data: dict[str, Any] | None) -> None:
+        self.baseline = EnergyBaseline.from_dict(data)
+        self.pending_wh = {}
+        self.last_published_kwh = None
+        if not data:
+            return
+        pending = data.get("pending_wh") or {}
+        if isinstance(pending, dict):
+            self.pending_wh = {str(key): float(wh) for key, wh in pending.items()}
+        if data.get("last_published_kwh") is not None:
+            self.last_published_kwh = float(data["last_published_kwh"])
 
 
 def energy_store(hass: Any, mac: str) -> Store:
@@ -191,9 +321,9 @@ def periods_from_history(
 ) -> list[HistoryPeriod]:
     """Map raw history slots to timestamped periods (oldest-first).
 
-    When ``drop_newest`` is True (default), the newest slot is excluded because it may be
-    the incomplete current hour/day/month (Heckie labels include "current"; moormaster
-    claims day/month omit today/current month — unverified).
+    When ``drop_newest`` is True (default), the newest slot is excluded because it is
+    the incomplete current hour/day/month (see Heckie; confirmed for hours by live
+    MEASURE comparison).
     """
     now = dt_util.as_local(now or dt_util.now())
     values = list(values_wh)

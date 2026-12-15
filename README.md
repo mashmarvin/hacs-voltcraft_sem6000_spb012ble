@@ -149,11 +149,13 @@ All sensor values are updated every 5 seconds:
 
 ### Total Energy and the Energy dashboard
 
-History is imported as an **external statistic**:
+History is imported as an **external statistic** (Home Assistant cannot attach external stats to a device registry entry). Each plug is labeled uniquely, for example:
 
-`voltcraft_sem6000_spb012ble:total_energy_<macwithoutcolons>`
+`Voltcraft (A3:00:00:00:14:4E) on-device history`
 
-Add that statistic in **Settings → Dashboards → Energy** so backfilled hours/days/months appear. Daily and monthly values cannot be split into hours, so each is stored as one sample at the period start (documented approximation). The entity state is for Lovelace and never decreases.
+Statistic id: `voltcraft_sem6000_spb012ble:total_energy_<macwithoutcolons>`
+
+In **Settings → Dashboards → Energy**, pick the **on-device history** source for that MAC — not the live `Total Energy` entity (which has no long backfill). Daily and monthly values cannot be split into hours, so each is stored as one sample at the period start (documented approximation). The entity state is for Lovelace and never decreases.
 
 ## Enable Debug Logging
 
