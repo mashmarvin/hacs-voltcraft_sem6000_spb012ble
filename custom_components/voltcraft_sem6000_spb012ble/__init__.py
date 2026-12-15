@@ -26,19 +26,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ble_device,
     )
 
-    # Connect lazily on first refresh (and reconnect on later polls as needed).
-    # Register advertisement callbacks only after a successful first refresh so a
-    # ConfigEntryNotReady path does not leave a dangling BLE subscription.
-    await coord.async_config_entry_first_refresh()
-    await coord.async_setup()
+    try:
+        # Load energy Store + BLE callbacks, then connect on first refresh.
+        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
+    except Exception:
+        await coord.async_shutdown()
+        raise
 
-    # Store coordinator in hass.data
+    await coord.async_sync_clock_if_needed()
+
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = coord
-
-    # Forward to platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-
     return True
 
 

@@ -145,12 +145,18 @@ class VoltcraftPowerFactorSensor(VoltcraftSensor):
 
 
 class VoltcraftEnergySensor(VoltcraftSensor):
-    """Total energy consumption sensor."""
+    """Total energy from on-device history (+ current-hour MEASURE estimate).
+
+    Long-term Energy dashboard backfill uses the external statistic
+    ``voltcraft_sem6000_spb012ble:total_energy_<mac>``. Prefer that statistic in
+    the Energy dashboard so imported history is included. The entity state is the
+    live cumulative total for Lovelace and never decreases.
+    """
 
     _attr_device_class = SensorDeviceClass.ENERGY
-    _attr_entity_registry_enabled_default = False
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
     _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_suggested_display_precision = 3
 
     def __init__(self, coordinator: VoltcraftDataUpdateCoordinator) -> None:
         """Initialize the energy sensor."""
@@ -161,4 +167,6 @@ class VoltcraftEnergySensor(VoltcraftSensor):
     @property
     def native_value(self) -> float | None:
         """Return the total energy value."""
-        return self.coordinator.data.consumed_energy if self.coordinator.data else None
+        if self.coordinator.data and self.coordinator.data.consumed_energy is not None:
+            return self.coordinator.data.consumed_energy
+        return self.coordinator.energy_tracker.total_kwh
