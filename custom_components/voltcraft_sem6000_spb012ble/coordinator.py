@@ -71,6 +71,7 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
         hass: HomeAssistant,
         mac: str,
         device_name: str | None,
+        ble_device: BLEDevice | None = None,
     ) -> None:
         super().__init__(
             hass,
@@ -78,9 +79,12 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
             name=f"{DOMAIN}_{mac}",
             update_interval=SCAN_INTERVAL,
         )
+        # format_mac() lowercases; Bluetooth history is keyed in uppercase.
         self.mac = format_mac(mac)
+        self._address = self.mac.upper()
         self._device_name = device_name
         self._client: BleakClient | None = None
+        self._cached_ble_device = ble_device
         self._lock = asyncio.Lock()
         self._latest_data: VoltcraftData | None = None
         self._unsub_ble: Callable[[], None] | None = None
@@ -95,7 +99,14 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
 
     def _resolve_device(self) -> BLEDevice | None:
         """Resolve the current BLEDevice via whichever adapter/proxy sees it."""
-        return bluetooth.async_ble_device_from_address(self.hass, self.mac, connectable=True)
+        # History lookups are case-sensitive and store addresses in uppercase.
+        device = bluetooth.async_ble_device_from_address(self.hass, self._address, connectable=True)
+        if device is None:
+            device = bluetooth.async_ble_device_from_address(self.hass, self._address, connectable=False)
+        if device is not None:
+            self._cached_ble_device = device
+            return device
+        return self._cached_ble_device
 
     def _on_disconnect(self, client: BleakClient) -> None:
         """Drop a dead client so the next poll reconnects."""
@@ -161,7 +172,7 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
         self._unsub_ble = bluetooth.async_register_callback(
             self.hass,
             self._async_ble_device_updated,
-            {"address": self.mac, "connectable": True},
+            {"address": self._address, "connectable": True},
             bluetooth.BluetoothScanningMode.ACTIVE,
         )
 
@@ -181,6 +192,7 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
         change: bluetooth.BluetoothChange,
     ) -> None:
         """Request a refresh when the plug is seen again while disconnected."""
+        self._cached_ble_device = service_info.device
         if self._client is not None and self._client.is_connected:
             return
         _LOGGER.debug(

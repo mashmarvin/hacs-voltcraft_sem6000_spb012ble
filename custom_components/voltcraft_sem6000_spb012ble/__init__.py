@@ -14,7 +14,8 @@ PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.SWITCH]
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     mac_address = entry.data[CONF_MAC]
-    ble_device = bluetooth.async_ble_device_from_address(hass, mac_address, connectable=True)
+    # Bluetooth advertisement history is keyed with uppercase addresses.
+    ble_device = bluetooth.async_ble_device_from_address(hass, mac_address.upper(), connectable=True)
     if not ble_device:
         raise ConfigEntryNotReady(f"Device {mac_address} not found")
 
@@ -22,6 +23,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass,
         mac_address,
         ble_device.name,
+        ble_device,
     )
 
     # Connect lazily on first refresh (and reconnect on later polls as needed).
