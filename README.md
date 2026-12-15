@@ -16,16 +16,14 @@ A Home Assistant custom component integration for **Voltcraft SEM6000** and **SP
   - Current (Amperes)
   - Frequency (Hz)
   - Power factor (0.0-1.0)
-  - Total consumed energy (kWh)
+- **Total Energy** from the plug’s on-device history (hourly / daily / monthly), with backfill into the Energy dashboard
 
 ## Missing Capabilities
 
 The device supports additional features (commands), which I don't plan to support (but PRs are welcome!):
-- Time sync (needed for scheduled power on/off)
 - Schedule power on/off (use Home Assistant automations instead)
 - Get/set device name
 - Set the power limit (called Power Protection in the app)
-- Power consumption history (Home Assistant will already collect power consumption data by itself)
 - Password protection
 - Calibration
 - Firmware update
@@ -145,9 +143,17 @@ All sensor values are updated every 5 seconds:
   - State Class: Measurement
 
 - **Total Energy** (`sensor.[device_mac_address]_energy`)
-  - Cumulative energy consumption in kilowatt-hours (kWh)
-  - Device Class: Energy
-  - State Class: Total Increasing
+  - Cumulative energy from on-device history + a live estimate for the incomplete current hour
+  - Device Class: Energy, State Class: Total Increasing
+  - The live MEASURE “energy” field is frozen on hardware v3 and is **not** used for this sensor
+
+### Total Energy and the Energy dashboard
+
+History is imported as an **external statistic**:
+
+`voltcraft_sem6000_spb012ble:total_energy_<macwithoutcolons>`
+
+Add that statistic in **Settings → Dashboards → Energy** so backfilled hours/days/months appear. Daily and monthly values cannot be split into hours, so each is stored as one sample at the period start (documented approximation). The entity state is for Lovelace and never decreases.
 
 ## Enable Debug Logging
 
@@ -162,7 +168,16 @@ logger:
     homeassistant.components.bluetooth: debug
 ```
 
-Then restart Home Assistant.
+Then restart Home Assistant. Download logs from **Settings → System → Logs** without editing hex lines.
+
+### Total Energy verification checklist
+
+1. Enable debug logging and restart. Wait for the first full history cycle on each plug (`Sent:` / history parse lines).
+2. Open the integration diagnostics and compare the last 23 h / last days with the Android app.
+3. Check whether the newest slot in each history response looks like the incomplete current hour/day/month.
+4. Restart HA twice. Total Energy must not drop or jump.
+5. Disable a proxy config entry, reconnect, and confirm history resumes without double-counting.
+6. In **Developer Tools → Statistics**, check for repair issues. Confirm the Energy dashboard shows backfilled data from the external statistic.
 
 ## Contributing
 

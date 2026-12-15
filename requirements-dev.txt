@@ -2,6 +2,7 @@
 
 ruff~=0.14.6
 mypy~=1.18.2
+pytest~=8.3.0
 
 # Runtime dependencies (needed for type checking and IDE)
 homeassistant~=2025.11.3
