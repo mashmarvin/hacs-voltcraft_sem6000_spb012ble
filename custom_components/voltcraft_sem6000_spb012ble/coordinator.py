@@ -36,7 +36,7 @@ from .energy_history import (
     filter_new_periods,
     stitch_history,
 )
-from .energy_statistics import energy_statistic_id
+from .energy_statistics import async_import_energy_periods_with_base, energy_statistic_id
 from .frame_buffer import FrameBuffer
 from .protocol import (
     HISTORY_REQUEST_PARAMS,
@@ -275,12 +275,23 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
         """Load energy store and register advertisement callbacks."""
         stored = await self._store.async_load()
         self._energy.baseline = type(self._energy.baseline).from_dict(stored)
+        # Existing config entries (upgrades / reloads) with no successful import yet
+        # get a full on-device history backfill — same path as a brand-new device.
+        if self._needs_full_backfill():
+            _LOGGER.info(
+                "%s: no imported energy history yet; will backfill from plug on connect",
+                self.mac,
+            )
         self._unsub_ble = bluetooth.async_register_callback(
             self.hass,
             self._async_ble_device_updated,
             {"address": self._address, "connectable": True},
             bluetooth.BluetoothScanningMode.ACTIVE,
         )
+
+    def _needs_full_backfill(self) -> bool:
+        """True when this entry has never successfully imported plug history."""
+        return not self._energy.baseline.last_imported_start
 
     async def async_shutdown(self) -> None:
         """Unregister callbacks and disconnect cleanly."""
@@ -313,19 +324,33 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
     def _schedule_history(self, *, reason: str) -> None:
         if self._history_task and not self._history_task.done():
             return
+        # Never imported → always treat as full backfill (existing entries after upgrade too).
+        if self._needs_full_backfill() and reason in ("startup", "reconnect"):
+            reason = "backfill"
         delay = (self._stagger % 15) + 1
         _LOGGER.debug("%s: scheduling history (%s) in %ss", self.mac, reason, delay)
 
         async def _runner() -> None:
-            await asyncio.sleep(delay)
-            await self._async_run_history(reason=reason)
+            try:
+                await asyncio.sleep(delay)
+                await self._async_run_history(reason=reason)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _LOGGER.exception("%s: history task (%s) failed", self.mac, reason)
 
         self._history_task = self.hass.async_create_task(_runner())
 
     async def _async_run_history(self, *, reason: str) -> None:
-        """Fetch history buffers needed for the gap, stitch, import, persist."""
+        """Fetch history buffers needed for the gap, stitch, import, persist.
+
+        ``backfill`` / first ``startup`` with no ``last_imported_start`` pulls month+day+hour
+        for any already-configured plug that never got a successful import — not only
+        brand-new config entries.
+        """
         now = dt_util.now()
         baseline = self._energy.baseline
+        full_backfill = reason == "backfill" or self._needs_full_backfill()
         need_month = True
         need_day = True
         need_hour = True
@@ -335,8 +360,10 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
             need_day = False
         elif reason == "daily":
             need_month = False
+        elif full_backfill:
+            need_month = need_day = need_hour = True
         elif reason == "startup" and baseline.last_imported_start:
-            # Incremental after restore: decide from gap size.
+            # Incremental after a prior successful import: decide from gap size.
             last = dt_util.parse_datetime(baseline.last_imported_start)
             if last is not None:
                 gap = now - dt_util.as_local(last)
@@ -380,6 +407,7 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
                 baseline.last_hour_poll = now.isoformat()
 
         if not any((hourly, daily, monthly)):
+            _LOGGER.warning("%s: history fetch returned no buffers (%s)", self.mac, reason)
             return
 
         # For incremental hour-only updates, stitch just hourly against empty coarser sets
@@ -391,34 +419,23 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
         else:
             periods = stitch_history(hourly, daily, monthly, now=now)
 
-        periods = filter_new_periods(periods, baseline.last_imported_start)
+        # Full backfill ignores last_imported_start so a failed prior attempt can retry.
+        import_cursor = None if full_backfill else baseline.last_imported_start
+        periods = filter_new_periods(periods, import_cursor)
         if not periods:
             _LOGGER.debug("%s: no new history periods to import", self.mac)
             await self._store.async_save(baseline.to_dict())
             return
 
-        # Absolute cumulative: if we already have a baseline, new imports add only new Wh,
-        # but statistics samples need continuous sum. Rebuild sum as baseline + incremental.
-        prior_wh = baseline.cumulative_wh
+        prior_wh = 0.0 if full_backfill else baseline.cumulative_wh
         incremental_wh = float(sum(p.wh for p in periods))
         new_total = self._energy.apply_non_decreasing(prior_wh + incremental_wh)
-
-        # Offset periods so imported sum continues from prior baseline.
-        from .energy_history import HistoryPeriod
-
-        offset_periods: list[HistoryPeriod] = []
-        running = prior_wh
-        for period in periods:
-            running += period.wh
-            # Import helper builds sum from period.wh alone — pass adjusted synthetic periods
-            # by emitting cumulative via a helper that accepts a starting sum.
-            offset_periods.append(period)
 
         first, last, _ = await async_import_energy_periods_with_base(
             self.hass,
             mac=self.mac,
             name=self._device_name or DEVICE_NAME,
-            periods=offset_periods,
+            periods=periods,
             base_wh=prior_wh,
         )
         baseline.cumulative_wh = new_total
@@ -526,47 +543,3 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
         )
         self._energy.baseline.clock_skew_warned = True
         await self._store.async_save(self._energy.baseline.to_dict())
-
-
-async def async_import_energy_periods_with_base(
-    hass: HomeAssistant,
-    *,
-    mac: str,
-    name: str,
-    periods: list,
-    base_wh: float,
-) -> tuple[datetime | None, datetime | None, float]:
-    """Import periods with an absolute cumulative sum starting at base_wh."""
-    from homeassistant.components.recorder.statistics import (
-        StatisticData,
-        StatisticMetaData,
-        async_add_external_statistics,
-    )
-    from homeassistant.const import UnitOfEnergy
-
-    if not periods:
-        return None, None, base_wh
-
-    running = base_wh
-    stats: list[StatisticData] = []
-    for period in periods:
-        running += period.wh
-        kwh = running / 1000.0
-        stats.append(
-            StatisticData(
-                start=dt_util.as_utc(period.start),
-                state=kwh,
-                sum=kwh,
-            )
-        )
-
-    metadata = StatisticMetaData(
-        has_mean=False,
-        has_sum=True,
-        name=f"{name} Total Energy",
-        source=DOMAIN,
-        statistic_id=energy_statistic_id(mac),
-        unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-    )
-    async_add_external_statistics(hass, metadata, stats)
-    return stats[0].start, stats[-1].start, running
