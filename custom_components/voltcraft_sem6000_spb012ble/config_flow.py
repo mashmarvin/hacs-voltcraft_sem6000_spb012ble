@@ -4,17 +4,17 @@ import logging
 from typing import Any
 
 import voluptuous as vol
-
-from homeassistant.const import CONF_MAC
-from homeassistant.helpers.device_registry import format_mac
 from homeassistant.components import onboarding
 from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,
     async_discovered_service_info,
 )
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.const import CONF_MAC
+from homeassistant.helpers.device_registry import format_mac
 
-from .const import DOMAIN, DEVICE_NAME, SERVICE_UUID
+from .const import DEVICE_NAME, DOMAIN
+from .discovery import is_supported_device
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -28,6 +28,14 @@ class MainConfigFlow(ConfigFlow, domain=DOMAIN):
         self._mac_address: str | None = None
 
     async def async_step_bluetooth(self, discovery_info: BluetoothServiceInfoBleak) -> ConfigFlowResult:
+        if not is_supported_device(discovery_info):
+            _LOGGER.debug(
+                "Ignoring unsupported BLE device %s (%s)",
+                discovery_info.address,
+                discovery_info.name,
+            )
+            return self.async_abort(reason="not_supported")
+
         device_unique_id = format_mac(discovery_info.address)
         await self.async_set_unique_id(device_unique_id)
         self._abort_if_unique_id_configured()
@@ -64,8 +72,9 @@ class MainConfigFlow(ConfigFlow, domain=DOMAIN):
             if address in current_addresses or address in self._discovered_devices:
                 continue
 
-            if SERVICE_UUID in discovery_info.service_uuids:
-                self._discovered_devices[address] = f"{discovery_info.name} ({address})"
+            if is_supported_device(discovery_info):
+                label_name = discovery_info.name or DEVICE_NAME
+                self._discovered_devices[address] = f"{label_name} ({address})"
 
         if not self._discovered_devices:
             return self.async_abort(reason="no_devices_found")

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from bleak import BleakClient, BleakGATTCharacteristic
+from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
-
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
-from homeassistant.helpers.device_registry import format_mac
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+from homeassistant.components import bluetooth
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo, format_mac
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import COMMAND_UUID, DEVICE_NAME, DOMAIN, NOTIFY_UUID, SCAN_INTERVAL
@@ -61,10 +64,11 @@ class VoltcraftData:
 
 
 class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]):
+    """Coordinator that owns a reconnectable BLE client for a Voltcraft plug."""
+
     def __init__(
         self,
         hass: HomeAssistant,
-        client: BleakClient,
         mac: str,
         device_name: str | None,
     ) -> None:
@@ -74,10 +78,12 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
             name=f"{DOMAIN}_{mac}",
             update_interval=SCAN_INTERVAL,
         )
-        self.client = client
         self.mac = format_mac(mac)
         self._device_name = device_name
+        self._client: BleakClient | None = None
+        self._lock = asyncio.Lock()
         self._latest_data: VoltcraftData | None = None
+        self._unsub_ble: Callable[[], None] | None = None
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -87,19 +93,102 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
             name=self._device_name or DEVICE_NAME,
         )
 
+    def _resolve_device(self) -> BLEDevice | None:
+        """Resolve the current BLEDevice via whichever adapter/proxy sees it."""
+        return bluetooth.async_ble_device_from_address(self.hass, self.mac, connectable=True)
+
+    def _on_disconnect(self, client: BleakClient) -> None:
+        """Drop a dead client so the next poll reconnects."""
+        if self._client is client:
+            _LOGGER.debug("%s: BLE disconnected", self.mac)
+            self._client = None
+
+    async def _drop_client(self) -> None:
+        """Disconnect and clear the client, ignoring teardown errors."""
+        client, self._client = self._client, None
+        if client is None:
+            return
+        try:
+            await client.disconnect()
+        except Exception:
+            _LOGGER.debug("%s: error while disconnecting stale client", self.mac, exc_info=True)
+
+    async def _ensure_connected(self) -> BleakClient:
+        """Return a live client, reconnecting through the best available proxy if needed."""
+        if self._client is not None and self._client.is_connected:
+            return self._client
+
+        if self._client is not None:
+            await self._drop_client()
+
+        device = self._resolve_device()
+        if device is None:
+            raise UpdateFailed(f"Device {self.mac} not currently visible to any Bluetooth adapter")
+
+        if device.name and not self._device_name:
+            self._device_name = device.name
+
+        try:
+            client = await establish_connection(
+                BleakClientWithServiceCache,
+                device,
+                self._device_name or self.mac,
+                disconnected_callback=self._on_disconnect,
+            )
+            self._client = client
+            await client.start_notify(NOTIFY_UUID, self._handle_notify)
+        except (BleakError, TimeoutError) as err:
+            await self._drop_client()
+            raise UpdateFailed(f"Failed to connect to {self.mac}: {err}") from err
+
+        _LOGGER.debug("%s: connected via BLE", self.mac)
+        return client
+
+    async def _async_write_command(self, payload: bytes) -> None:
+        """Write a GATT command, reconnecting as needed and dropping the client on failure."""
+        async with self._lock:
+            try:
+                client = await self._ensure_connected()
+                await client.write_gatt_char(COMMAND_UUID, payload)
+            except UpdateFailed:
+                raise
+            except (BleakError, TimeoutError) as err:
+                await self._drop_client()
+                raise UpdateFailed(f"Failed to send command to {self.mac}: {err}") from err
+
     async def async_setup(self) -> None:
-        await self.client.start_notify(NOTIFY_UUID, self._handle_notify)
+        """Register advertisement callbacks used to speed up recovery after a drop."""
+        self._unsub_ble = bluetooth.async_register_callback(
+            self.hass,
+            self._async_ble_device_updated,
+            {"address": self.mac, "connectable": True},
+            bluetooth.BluetoothScanningMode.ACTIVE,
+        )
 
     async def async_shutdown(self) -> None:
-        try:
-            await self.client.stop_notify(NOTIFY_UUID)
-        except BleakError as err:
-            _LOGGER.debug("Error stopping notifications: %s", err)
+        """Unregister callbacks and disconnect cleanly."""
+        if self._unsub_ble is not None:
+            self._unsub_ble()
+            self._unsub_ble = None
 
-        try:
-            await self.client.disconnect()
-        except BleakError as err:
-            _LOGGER.debug("Error disconnecting client: %s", err)
+        async with self._lock:
+            await self._drop_client()
+
+    @callback
+    def _async_ble_device_updated(
+        self,
+        service_info: bluetooth.BluetoothServiceInfoBleak,
+        change: bluetooth.BluetoothChange,
+    ) -> None:
+        """Request a refresh when the plug is seen again while disconnected."""
+        if self._client is not None and self._client.is_connected:
+            return
+        _LOGGER.debug(
+            "%s: advertisement seen while disconnected (change=%s), requesting refresh",
+            self.mac,
+            change,
+        )
+        self.hass.async_create_task(self.async_request_refresh())
 
     async def _async_update_data(self) -> VoltcraftData | None:
         """Fetch data from the device.
@@ -107,12 +196,7 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
         This sends a measure command and returns the latest data.
         The actual data update happens asynchronously via a notification handler.
         """
-
-        try:
-            await self.client.write_gatt_char(COMMAND_UUID, Command.MEASURE.build_payload())
-        except BleakError as err:
-            raise UpdateFailed(f"Failed to send measure command: {err}") from err
-
+        await self._async_write_command(Command.MEASURE.build_payload())
         return self._latest_data
 
     async def _handle_notify(self, sender: BleakGATTCharacteristic, data: bytearray) -> None:
@@ -135,7 +219,7 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
     async def async_send_switch_command(self, mode: SwitchModes) -> None:
         """Send a switch command to the device."""
         try:
-            await self.client.write_gatt_char(COMMAND_UUID, mode.build_payload())
-        except BleakError as err:
+            await self._async_write_command(mode.build_payload())
+        except UpdateFailed as err:
             _LOGGER.error("Failed to send switch command: %s", err)
             raise

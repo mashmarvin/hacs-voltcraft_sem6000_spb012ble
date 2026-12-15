@@ -8,7 +8,8 @@ A Home Assistant custom component integration for **Voltcraft SEM6000** and **SP
 
 - Turn outlet on/off
 - Monitor outlet state (on/off)
-- Automatic Discovery
+- Automatic discovery (with tightened BLE matching)
+- Automatic reconnect after BLE drops (including ESPHome Bluetooth proxies)
 - Real-time sensor monitoring (updated every 5 seconds):
   - Power consumption (Watts)
   - Voltage (Volts)
@@ -33,7 +34,7 @@ The device supports additional features (commands), which I don't plan to suppor
 
 ### Hardware
 
-- A Bluetooth adapter for your Home Assistant
+- A Bluetooth adapter for your Home Assistant, and/or one or more [ESPHome Bluetooth proxies](https://esphome.io/components/bluetooth_proxy.html)
 - Voltcraft SEM6000 or SPB012BLE smart power plug
 
 ### Software
@@ -49,7 +50,7 @@ The device supports additional features (commands), which I don't plan to suppor
 1. Open HACS in your Home Assistant instance
 2. Click on **Integrations**
 3. Click the three dots in the top right corner and select **Custom repositories**
-4. Add this repository URL: `https://github.com/Anty0/homeassistant-voltcraft_sem6000_spb012ble-integration`
+4. Add this repository URL: `https://github.com/mashmarvin/hacs-voltcraft_sem6000_spb012ble`
 5. Select **Integration** as the category
 6. Click **Add**
 7. Find "Voltcraft SEM6000 / SPB012BLE" in the integration list and click **Download**
@@ -69,12 +70,21 @@ The device supports additional features (commands), which I don't plan to suppor
 
 ### Device Discovery
 
-The Home Assistant should automatically discover Voltcraft SEM6000 and SPB012BLE devices via Bluetooth. Make sure:
+Home Assistant can automatically discover Voltcraft SEM6000 and SPB012BLE plugs via Bluetooth. Discovery is intentionally strict so unrelated BLE devices that also use the common `FFF0` service UUID are not offered.
+
+A device is accepted when it is connectable, advertises service UUID `0000fff0-0000-1000-8000-00805f9b34fb`, and matches at least one of:
+
+- Local name starting with **Voltcraft** (default on most units)
+- Local name starting with **Volcraft** (misspelling seen on some SEM6000 SE / SPB012BLE units)
+- Manufacturer data company ID `0` whose first 6 bytes are the BLE MAC address reversed (covers plugs renamed in the official app)
+
+Make sure:
+
 - Bluetooth integration is enabled
 - The device is powered on
-- The device is within Bluetooth range of your Home Assistant host
+- The device is within range of your Home Assistant host or a Bluetooth proxy
 
-If the device is found, it will appear in the integration list under **Devices & Services**, where you can configure it.
+If the device is found, it will appear under **Settings → Devices & Services**, where you can configure it.
 
 ### Setup via UI
 
@@ -84,7 +94,11 @@ If the device is found, it will appear in the integration list under **Devices &
 4. Search for "Voltcraft SEM6000 / SPB012BLE"
 5. Select your device from the list of discovered Bluetooth devices
 6. Confirm the device selection
-7. The integration will create a switch entity for your power plug
+7. The integration will create a switch entity and sensors for your power plug
+
+### Connection recovery
+
+The integration does not keep a dead BLE client forever. If the link drops (proxy reboot, Wi-Fi hiccup, weak signal, plug power cycle), entities go unavailable and the next poll reconnects through whichever adapter or proxy currently sees the plug. When an advertisement is seen while disconnected, a refresh is requested so recovery does not always wait for the full poll interval.
 
 ## Entities
 
@@ -144,6 +158,8 @@ logger:
   default: info
   logs:
     custom_components.voltcraft_sem6000_spb012ble: debug
+    bleak_retry_connector: debug
+    homeassistant.components.bluetooth: debug
 ```
 
 Then restart Home Assistant.
@@ -158,6 +174,7 @@ Contributions are welcome! Please feel free to submit a Pull Request or open an 
 
 ## Credits
 
+- Forked from [Anty0/homeassistant-voltcraft_sem6000_spb012ble-integration](https://github.com/Anty0/homeassistant-voltcraft_sem6000_spb012ble-integration)
 - Protocol reverse-engineered by monitoring the official Android app and ravaging through other public repositories
 - Inspiration taken from [here](https://codeberg.org/ldb/spb012ble) and [here](https://gitlab.youmi-lausanne.ch/amasson/hass-voltcraft-sem6000)
 
